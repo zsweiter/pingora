@@ -36,10 +36,13 @@ use crate::services::Service as ServiceTrait;
 use async_trait::async_trait;
 use log::{debug, error, info};
 use pingora_error::Result;
-use pingora_runtime::current_handle;
+use pingora_runtime::{current_handle, current_handles};
+use rand::Rng;
 use std::fs::Permissions;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use tokio::runtime::Handle;
 
 /// Override the runtime options used to run a listening service.
 pub type RuntimeOptsOverride = Arc<dyn Fn(&RuntimeOpts) -> Option<RuntimeOpts> + Send + Sync>;
@@ -224,6 +227,43 @@ impl<A> Service<A, ()> {
     }
 }
 
+/// Spawns the connections accepted by one accept loop.
+///
+/// Under a `NoSteal` runtime it takes the runtime's threads in turn, starting at a random one so
+/// that several accept loops don't all start on the same thread. A connection stays on the thread
+/// it is given for its whole life, because `NoSteal` threads never steal work, so picking a random
+/// thread leaves a few long-lived connections unevenly spread. Under any other runtime it spawns
+/// on [current_handle], as before.
+struct ConnectionSpawner {
+    handles: Option<Box<[Handle]>>,
+    next: usize,
+}
+
+impl ConnectionSpawner {
+    fn new() -> Self {
+        let handles = current_handles().filter(|handles| !handles.is_empty());
+        let next = handles
+            .as_ref()
+            .map_or(0, |handles| rand::thread_rng().gen_range(0..handles.len()));
+        ConnectionSpawner { handles, next }
+    }
+
+    fn spawn<F>(&mut self, future: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        match &self.handles {
+            Some(handles) => {
+                handles[self.next].spawn(future);
+                self.next = (self.next + 1) % handles.len();
+            }
+            None => {
+                current_handle().spawn(future);
+            }
+        }
+    }
+}
+
 impl<A, DS> Service<A, DS>
 where
     A: ServerApp<DS> + Send + Sync + 'static,
@@ -245,6 +285,7 @@ where
         mut stack: TransportStack,
         mut shutdown: ShutdownWatch,
     ) {
+        let mut spawner = ConnectionSpawner::new();
         // the accept loop, until the system is shutting down
         loop {
             let new_io = tokio::select! { // TODO: consider biased for perf reason?
@@ -274,7 +315,7 @@ where
                     };
                     let app = app_logic.clone();
                     let shutdown = shutdown.clone();
-                    current_handle().spawn(async move {
+                    spawner.spawn(async move {
                         let peer_addr = io.peer_addr();
                         match io.handshake_with_limits().await {
                             Ok(io) => Self::handle_event(io, app, shutdown).await,
@@ -429,6 +470,72 @@ mod tests {
             let _ = self.0.send(session);
             None
         }
+    }
+
+    /// Reports the thread that serves each connection, then keeps it until its client sends a
+    /// byte.
+    struct ReportThread(std::sync::mpsc::Sender<std::thread::ThreadId>);
+
+    #[async_trait]
+    impl ServerApp for ReportThread {
+        async fn process_new(
+            self: &Arc<Self>,
+            mut session: Stream,
+            _shutdown: &ShutdownWatch,
+        ) -> Option<Stream> {
+            let _ = self.0.send(std::thread::current().id());
+            let mut buf = [0; 1];
+            let _ = session.read(&mut buf).await;
+            None
+        }
+    }
+
+    #[test]
+    fn test_no_steal_connections_take_threads_in_turn() {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 2;
+        let rt = pingora_runtime::Runtime::new_no_steal(THREADS, "test");
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (thread_tx, thread_rx) = std::sync::mpsc::channel();
+        let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let endpoint = rt.get_handle().spawn(async move {
+            let mut listeners = Listeners::tcp("127.0.0.1:0");
+            let stack = listeners
+                .build(
+                    #[cfg(unix)]
+                    None,
+                )
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            addr_tx.send(stack.local_addr().unwrap()).unwrap();
+            Service::<ReportThread>::run_endpoint(
+                Arc::new(ReportThread(thread_tx)),
+                stack,
+                shutdown,
+            )
+            .await;
+        });
+        let addr = addr_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let mut clients = Vec::new();
+        let mut per_thread = HashMap::new();
+        for _ in 0..THREADS * ROUNDS {
+            clients.push(std::net::TcpStream::connect(addr).unwrap());
+            let thread = thread_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            *per_thread.entry(thread).or_insert(0) += 1;
+        }
+        assert_eq!(per_thread.len(), THREADS, "{per_thread:?}");
+        assert!(per_thread.values().all(|&n| n == ROUNDS), "{per_thread:?}");
+
+        drop(clients);
+        shutdown_tx.send(true).unwrap();
+        futures::executor::block_on(endpoint).unwrap();
+        rt.shutdown_timeout(Duration::from_secs(1));
     }
 
     /// An endpoint that keeps at most one connection open.

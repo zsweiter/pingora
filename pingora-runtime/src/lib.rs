@@ -666,6 +666,18 @@ pub fn current_handle() -> Handle {
         .unwrap_or_else(Handle::current)
 }
 
+/// Return the [Handle]s of every thread of the current `NoSteal` runtime, in a fixed order.
+///
+/// Return `None` if the current thread is not a worker of a `NoSteal` runtime, for example
+/// under a `Steal` runtime. Unlike [current_handle], this lets a caller choose the thread
+/// itself, such as taking the threads in turn.
+pub fn current_handles() -> Option<Box<[Handle]>> {
+    CURRENT_HANDLE
+        .try_with(|slot| slot.borrow().as_ref()?.get().cloned())
+        .ok()
+        .flatten()
+}
+
 type Control = (Sender<Duration>, JoinHandle<()>);
 type Pools = Arc<OnceCell<Box<[Handle]>>>;
 
@@ -823,6 +835,25 @@ fn test_no_steal_runtime() {
     });
 
     assert_eq!(ret, 1);
+}
+
+#[test]
+fn test_current_handles() {
+    use std::sync::mpsc;
+    use tokio::time::Duration;
+
+    let rt = Runtime::new_no_steal(3, "test");
+    let (tx, rx) = mpsc::channel();
+    rt.get_handle().spawn(async move {
+        let _ = tx.send(current_handles().map(|handles| handles.len()));
+    });
+    let threads = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(threads, Some(3));
+    rt.shutdown_timeout(Duration::from_secs(1));
+
+    let rt = Runtime::new_steal(2, "test");
+    let handles = rt.get_handle().block_on(async { current_handles() });
+    assert!(handles.is_none());
 }
 
 #[test]
